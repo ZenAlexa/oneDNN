@@ -1411,6 +1411,87 @@ float compute_blocking_heuristic_avx512(brgemm_matmul_conf_t &bgmmc,
 
     if (use_large_m_blk) min_m_blk = max_m_blk;
 
+    // Large plain f32 weights with a moderate M. Every M chunk makes its own
+    // pass over B: in place with an N wide stride, or through copy B when N
+    // is a power of two (see `use_buffer_b()`). B is much larger than L2, so
+    // each pass is served by L3 or DRAM and, as M is small, the passes
+    // outweigh the kernel time. Read B once per N block instead: copy the
+    // panel to the buffer B regardless of N and reuse it across the M chunk.
+    // The copy needs enough rows of M to pay off and a pass over B gets
+    // cheap relative to the kernel for a large M, hence the range of M.
+    const dim_t wei_bytes = matmul.K * matmul.N * bgmmc.b_dt_sz;
+    const dim_t l2_size = cpu::platform::get_per_core_cache_size(2);
+    const bool tune_b_traffic = bm_conf_utils.is_f32()
+            && bgmmc.isa == avx512_core && !bgmmc.is_gemv && bgmmc.batch == 1
+            && bm_conf_utils.check_is_plain(bgmmc.wei_tag)
+            && !bgmmc.use_buffer_a && !use_k_partitioning && matmul.M >= 64
+            && matmul.M <= 1024 && matmul.N > 256 && wei_bytes > 4 * l2_size;
+    if (tune_b_traffic) {
+        // B is read once per M chunk and A once per N block. In units of the
+        // kernel time, a pass over B costs about `b_pass_cost / M` (B comes
+        // from DRAM, read by all the cores of a socket, or from L3 when it
+        // fits in half of the L3 share of the threads, leaving room for A and
+        // C) and a pass over A about `a_pass_cost / N_blk` (A comes from L3).
+        // The passes are weighted against the work of the most loaded thread
+        // (see `balance211()`), so M is split into chunks only when the
+        // threads cannot be balanced over N. B is plain and copied, so N_blk
+        // is not tied to the weights layout and is used to balance the
+        // threads. The values are empirical.
+        // A blocking with fewer work items than threads is skipped: it leaves
+        // threads idle, and a threadpool that does not cap its workers at the
+        // number of items may pack the items on even fewer workers. If no
+        // blocking is left, the regular heuristic below is used.
+        const dim_t l3_share
+                = static_cast<dim_t>(cpu::platform::get_per_core_cache_size(3))
+                * nthr;
+        const float b_pass_cost = 2 * wei_bytes <= l3_share ? 16.f : 64.f;
+        constexpr float a_pass_cost = 5.f;
+        const float m_chunk_cost = b_pass_cost / static_cast<float>(matmul.M);
+        const float ideal_work = static_cast<float>(matmul.M * matmul.N)
+                / static_cast<float>(nthr);
+        dim_t best_m_blk = 0, best_n_blk = 0;
+        int best_m_chunk_size = 0;
+        float best_cost = nstl::numeric_limits<float>::max();
+        for (dim_t m_chunks = 1;
+                1.f + static_cast<float>(m_chunks) * m_chunk_cost < best_cost;
+                ++m_chunks) {
+            const dim_t m_chunk_elems = div_up(matmul.M, m_chunks);
+            if (m_chunks > 1 && m_chunk_elems < min_m_blk) break;
+            const dim_t m_blk
+                    = div_up(m_chunk_elems, div_up(m_chunk_elems, max_m_blk));
+            const int m_chunk_size
+                    = static_cast<int>(div_up(m_chunk_elems, m_blk));
+            // Rounding of the M blocks may merge the M chunks.
+            const dim_t actual_m_chunks
+                    = div_up(matmul.M, m_blk * m_chunk_size);
+            for (const dim_t cur_n_blk : {n_blk, (dim_t)48, (dim_t)32}) {
+                const dim_t cur_n_chunks = div_up(matmul.N, cur_n_blk);
+                if (actual_m_chunks * cur_n_chunks < nthr) continue;
+                const dim_t work_amount = m_chunks * cur_n_chunks;
+                const float max_work = static_cast<float>(
+                        div_up(work_amount, nthr) * m_chunk_elems * cur_n_blk);
+                const float cost = max_work / ideal_work
+                        + static_cast<float>(m_chunks) * m_chunk_cost
+                        + a_pass_cost / static_cast<float>(cur_n_blk);
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_m_blk = m_blk;
+                    best_m_chunk_size = m_chunk_size;
+                    best_n_blk = cur_n_blk;
+                }
+            }
+        }
+
+        if (best_n_blk > 0) {
+            bgmmc.use_buffer_b = true;
+            matmul_avx512_blocking_params_t cur_params(matmul, nthr);
+            cur_params.update_params(best_m_chunk_size, best_m_blk, 1,
+                    best_n_blk, brgemm_bs, k_blk, 1);
+            best_blocking = cur_params;
+            return cur_params.get_imbalance();
+        }
+    }
+
     // Amortize f4 decompression over M without evicting the reused panels.
     // On AVX10.2 hybrid CPUs, large M chunks hurt cache/TLB locality more
     // than they save in decompression. Keep the regular blocking there.
