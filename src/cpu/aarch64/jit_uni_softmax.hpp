@@ -22,6 +22,7 @@
 #include <memory>
 
 #include "common/c_types_map.hpp"
+#include "common/dnnl_thread.hpp"
 #include "common/memory_tracking.hpp"
 #include "common/primitive.hpp"
 #include "common/utils.hpp"
@@ -48,32 +49,13 @@ struct jit_uni_softmax_fwd_t : public primitive_t {
                 JIT_IMPL_NAME_HELPER("jit:", isa, ""), jit_uni_softmax_fwd_t);
 
         status_t init(const engine_t *engine) {
-            auto is_dense = [&]() {
-                const memory_desc_wrapper src_d(src_md());
-                const auto &bd = src_d.blocking_desc();
-
-                if (!src_d.is_dense(true) || !src_d.only_padded_dim(axis()))
-                    return false;
-
-                if (src_d.is_plain()) return bd.strides[axis()] == 1;
-
-                // It is fine to use float here as the kernel uses halfs of
-                // vector registers.
-                const int blk_size = simd_elems(data_type_t::dnnl_f32, isa);
-                // 31 is a general limit, 4 is for unroll_regs_ = 16;
-                const size_t max_stride = (1LL << (31 - 4)) - 1;
-                const int last_blk = bd.inner_nblks - 1;
-                return bd.inner_blks[last_blk] == blk_size
-                        && bd.inner_idxs[last_blk] == axis()
-                        && sizeof(float) * bd.strides[axis()] < max_stride;
-            };
-
             using namespace data_type;
             using skip_mask_t = primitive_attr_t::skip_mask_t;
 
             const auto src_dt = src_md()->data_type;
             const auto dst_dt = dst_md()->data_type;
             bool ok = mayiuse(isa) && is_fwd() && !has_zero_dim_memory()
+                    && memory_desc_wrapper(src_md()).is_plain()
                     && utils::one_of(src_dt, f32, bf16, f16, s8, u8)
                     && utils::one_of(dst_dt, f32, bf16, f16, s8, u8)
                     && IMPLICATION(
@@ -86,9 +68,13 @@ struct jit_uni_softmax_fwd_t : public primitive_t {
                     && set_default_formats() == status::success;
             if (!ok) return status::unimplemented;
 
-            ok = memory_desc_wrapper(src_md()).similar_to(
-                         memory_desc_wrapper(dst_md()), true, false, 0)
-                    && is_dense(); // not dense impl can be easily done
+            const memory_desc_wrapper src_d(src_md());
+            const bool src_format_ok = src_d.is_dense() && src_d.is_plain()
+                    && src_d.blocking_desc().strides[axis()] == 1;
+            const bool src_and_dst_match = src_d.similar_to(
+                    memory_desc_wrapper(dst_md()), true, false, 0);
+            ok = src_format_ok && src_and_dst_match;
+
             if (!ok) return status::unimplemented;
 
             nthr_ = dnnl_get_max_threads();

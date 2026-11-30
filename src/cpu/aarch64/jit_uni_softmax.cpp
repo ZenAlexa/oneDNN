@@ -1005,29 +1005,22 @@ status_t jit_uni_softmax_fwd_t<isa>::execute(const exec_ctx_t &ctx) const {
     const memory_desc_wrapper dst_d(pd()->dst_md());
     const auto src_data_type_size = src_d.data_type_size();
     const auto dst_data_type_size = dst_d.data_type_size();
-    const auto &bd = src_d.blocking_desc();
-    const auto axis = pd()->axis();
 
     const auto axis_size_padded = pd()->axis_size(true);
-    const auto inner_stride
-            = bd.inner_nblks ? bd.inner_blks[bd.inner_nblks - 1] : (dim_t)1;
-    const auto inner_size = bd.strides[axis] / inner_stride;
-    const auto process_n_elems = pd()->axis_size() * inner_size;
-    const auto outer_stride = axis_size_padded * inner_size;
-    const auto outer_size = src_d.nelems(true) / outer_stride;
+    const auto outer_size = src_d.nelems(true) / axis_size_padded;
 
     const int nthr = pd()->nthr_;
 
-    parallel_nd_ext(nthr, outer_size, inner_size,
-            [= COMPAT_THIS_CAPTURE](int ithr, int, dim_t ou, dim_t in) {
-        dim_t offset = (ou * outer_stride + in * inner_stride);
+    parallel_nd_ext(
+            nthr, outer_size, [= COMPAT_THIS_CAPTURE](int ithr, int, dim_t ou) {
+        dim_t offset = (ou * axis_size_padded);
         const char *src_ptr = src + offset * src_data_type_size;
         char *dst_ptr = dst + offset * dst_data_type_size;
         char *interim_ptr = scratchpad_ptr
                 ? scratchpad_ptr + ithr * axis_size_padded * sizeof(float)
                 : nullptr;
         softmax_driver_->exec(src_ptr, dst_ptr, interim_ptr, src_scales,
-                dst_scales, process_n_elems);
+                dst_scales, pd()->axis_size());
     });
 
     return status::success;
